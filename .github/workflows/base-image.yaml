@@ -1,0 +1,81 @@
+# Weekly check that the base image pinned in housekeeper_agent/Dockerfile is still current. A red run is
+# the update proposal: its error names the new FROM line. Change the Dockerfile to it (CI builds both
+# architectures on push).
+#
+# Decision: this replaces Dependabot's docker updates, which failed on every run from 2026-10-15 to 2026-12-24
+# with 429 from public.ecr.aws (it looks up many tags; this looks up two: the pinned tag and the next minor).
+# Why not Docker Hub: it rate-limits GitHub runners, which is why the Dockerfile pulls from the ECR mirror.
+# Don't undo unless: a Dependabot docker run against this registry is seen to succeed.
+name: Base image check
+
+on:
+  schedule:
+    - cron: "17 10 * * 4"
+  workflow_dispatch:
+  # So a change to this file is run before it reaches main (schedule only runs from main).
+  push:
+    branches-ignore: [main]
+    paths: [.github/workflows/base-image.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the pinned base image with the registry
+        shell: bash
+        run: |
+          dockerfile=housekeeper_agent/Dockerfile
+          ref="$(awk '$1 == "FROM" {print $2; exit}' "$dockerfile")"
+          image="${ref%@*}"
+          pinned="${ref#*@}"
+          tag="${image##*:}"
+          if [[ ! "$ref" == *@sha256:* || ! "$tag" =~ ^([0-9]+)\.([0-9]+)(-.*)?$ ]]; then
+            echo "::error file=${dockerfile}::Expected FROM <image>:<major>.<minor>[-suffix]@sha256:..., got '${ref}'"
+            exit 1
+          fi
+          next="${image%:*}:${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1))${BASH_REMATCH[3]}"
+
+          # Prints the tag's digest, or "none" if the registry has no such tag. Anything else is a failure.
+          digest() {
+            local out try
+            for try in 1 2 3; do
+              if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>&1)" \
+                  && [[ "$out" == sha256:* ]]; then
+                echo "$out"
+                return 0
+              fi
+              if [[ "$out" == *"not found"* ]]; then
+                echo none
+                return 0
+              fi
+              sleep $((try * ${RETRY_SECONDS:-30}))
+            done
+            echo "::error::Could not look up $1: ${out}" >&2
+            return 1
+          }
+
+          current="$(digest "$image")" || exit 1
+          newer="$(digest "$next")" || exit 1
+          echo "pinned ${pinned}"
+          echo "${image} is ${current}"
+          echo "${next} is ${newer}"
+
+          stale=0
+          if [[ "$current" == none ]]; then
+            echo "::error file=${dockerfile}::The pinned tag ${image} is no longer in the registry"
+            stale=1
+          elif [[ "$current" != "$pinned" ]]; then
+            echo "::error file=${dockerfile}::Base image is out of date. New line: FROM ${image}@${current}"
+            stale=1
+          fi
+          if [[ "$newer" != none ]]; then
+            echo "::error file=${dockerfile}::A newer Python is out. New line: FROM ${next}@${newer}"
+            stale=1
+          fi
+          exit "$stale"

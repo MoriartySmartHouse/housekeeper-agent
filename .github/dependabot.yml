@@ -1,8 +1,6 @@
 version: 2
 updates:
-  - package-ecosystem: docker
-    directory: /housekeeper_agent
-    schedule: {interval: weekly}
+  # The base image is watched by workflows/base-image.yaml (Dependabot hit the registry rate limit).
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}
