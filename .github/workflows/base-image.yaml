@@ -41,23 +41,31 @@ jobs:
           fi
           next="${image%:*}:${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1))${BASH_REMATCH[3]}"
 
+          if [[ "$image" != public.ecr.aws/* ]]; then
+            echo "::error file=${dockerfile}::This check only knows public.ecr.aws, got '${image}'"
+            exit 1
+          fi
+          # The registry API directly, one HEAD per tag: "docker buildx imagetools inspect" reads far more and got 429.
+          token="$(curl -sSf --retry 3 --retry-delay "${RETRY_SECONDS:-30}" \
+            'https://public.ecr.aws/token/?service=public.ecr.aws&scope=aws' | jq -er .token)"
+
           # Prints the tag's digest, or "none" if the registry has no such tag. Anything else is a failure.
           digest() {
-            local out try
-            for try in 1 2 3; do
-              if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>&1)" \
-                  && [[ "$out" == sha256:* ]]; then
-                echo "$out"
-                return 0
-              fi
-              if [[ "$out" == *"not found"* ]]; then
-                echo none
-                return 0
-              fi
-              sleep $((try * ${RETRY_SECONDS:-30}))
-            done
-            echo "::error::Could not look up $1: ${out}" >&2
-            return 1
+            local name="${1#public.ecr.aws/}" headers code found
+            headers="$(mktemp)"
+            code="$(curl -sS -I --retry 3 --retry-delay "${RETRY_SECONDS:-30}" -o "$headers" -w '%{http_code}' \
+              -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+              "https://public.ecr.aws/v2/${name%:*}/manifests/${name##*:}")" || code="no answer"
+            found="$(awk 'tolower($1) == "docker-content-digest:" {print $2}' "$headers" | tr -d '\r')"
+            if [[ "$code" == 200 && "$found" == sha256:* ]]; then
+              echo "$found"
+            elif [[ "$code" == 404 ]]; then
+              echo none
+            else
+              echo "::error::Could not look up $1: HTTP ${code}" >&2
+              return 1
+            fi
           }
 
           current="$(digest "$image")" || exit 1
