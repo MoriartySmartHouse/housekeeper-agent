@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+- **A report that cannot be sent is tried again.** If the Housekeeper service is restarting or unreachable, the App
+  now tries the same report four more times over about four to five minutes instead of waiting for the next hour.
+  A report the service refuses (for example a wrong site key) is not tried again. While it is trying, Watson's
+  sensor is updated a few minutes later than usual.
+
 ## 0.1.18 (2026-11-22)
 - **Watched entities keep their bad-since clock across a reload.** A template reload re-creates the entity
   (unavailable for a second, then its restored state), which resets HA's `last_changed`. A watched entity that was

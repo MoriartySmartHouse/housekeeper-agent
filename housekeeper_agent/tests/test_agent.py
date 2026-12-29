@@ -1,3 +1,4 @@
+import itertools
 import json
 import signal
 import sys
@@ -270,3 +271,53 @@ def test_sensor_detail_stays_small_and_counts_what_it_dropped():
     assert len(s["items"]) == agent.DETAIL_ITEMS and s["more"] == 28 and len(s["items"][0]["name"]) == 60
     huge = [_chk(f"watch.{i}", "WARN") for i in range(200)]
     assert len(json.dumps(agent.check_details(None, huge))) <= agent.DETAIL_MAX_BYTES
+
+
+# ---- a report that cannot be sent is tried again
+
+def _central(monkeypatch, answer):
+    """cycle() against a fake central on a fake clock: `answer(clock)` returns a reply or raises."""
+    clock, tries = [0.0], []
+    monkeypatch.setattr(agent, "gather", lambda token: ({"errors": {}, "states": None}, "2026.10.0"))
+    monkeypatch.setattr(agent, "load_memory", lambda: {})
+    monkeypatch.setattr(agent.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    def http(method, url, token=None, body=None, timeout=30):
+        if url.endswith("/v1/report"):
+            tries.append((clock[0], body["report_id"]))
+            return answer(clock[0])
+    monkeypatch.setattr(agent, "http", http)
+    card, reply, status = agent.cycle({"site_id": "x", "central_url": "https://c.example", "site_key": "k",
+                                       "watch": []}, "t")
+    return clock, tries, card, reply, status
+
+
+def test_central_down_for_a_minute_the_report_still_arrives_once(monkeypatch):
+    arrived = []
+
+    def answer(now):
+        if now < 60:
+            raise agent.urllib.error.URLError("connection refused")
+        arrived.append(now)
+        return {"household": []}
+    _, tries, card, reply, status = _central(monkeypatch, answer)
+    assert len(arrived) == 1 and reply == {"household": []} and status["attributes"]["central_reached"] is True
+    assert {rid for _, rid in tries} == {card["report_id"]}       # the same card, so central can spot a duplicate
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 409, 413, 422])
+def test_a_report_central_refuses_is_not_retried(monkeypatch, code):
+    def answer(now):
+        raise _http_error(code)
+    clock, tries, _, reply, _ = _central(monkeypatch, answer)
+    assert len(tries) == 1 and clock[0] == 0 and reply is None
+
+
+def test_central_stays_down_growing_jittered_gaps_then_gives_up(monkeypatch):
+    def answer(now):
+        raise _http_error(503)
+    monkeypatch.setattr(agent.random, "uniform", lambda low, high: high)
+    clock, tries, _, reply, status = _central(monkeypatch, answer)
+    gaps = [b[0] - a[0] for a, b in itertools.pairwise(tries)]
+    assert gaps == [s * 1.25 for s in agent.SEND_RETRY_S] and gaps == sorted(gaps)
+    assert clock[0] < 600 and reply is None and status["attributes"]["central_reached"] is False

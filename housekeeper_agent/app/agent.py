@@ -13,6 +13,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import signal
 import socket
@@ -37,6 +38,10 @@ DETAIL_ITEMS, DETAIL_NAME_CHARS, DETAIL_MAX_BYTES = 12, 60, 6000   # the sensor'
 CORE_RETRY_S = 60
 STATUS_WATCH_S = 180   # between runs: is our sensor still there? (an HA restart wipes it)
 MIN_KEY_LEN = 32
+SEND_RETRY_S = (15, 30, 60, 120)   # gaps before each new try of a report (up to 25 % longer, at random)
+# Central has answered and would answer the same card the same way. 401 also counts towards central blocking us,
+# 409 = it already has this report_id.
+SEND_REFUSED = {400, 401, 403, 409, 413, 422}
 
 log = logging.getLogger("housekeeper")
 
@@ -519,6 +524,26 @@ def remember_published(ids, path=MEMORY_FILE):
     save_memory(mem, path)
 
 
+def send_report(opts, card):
+    """POST the card to central and return its reply, or None. A send that fails is tried again (SEND_RETRY_S, with
+    jitter so many houses do not all come back at once), so a central restart does not cost the hour's report. Every
+    try sends the same card: central rejects a report_id it already has, so it is never stored twice.
+    Decision: the retries block the cycle, so during an outage the sensor is written some minutes late.
+    Why: one straight line, with one status write and one reply. Don't undo unless that delay matters to a house."""
+    for gap in (*SEND_RETRY_S, None):
+        try:
+            reply = http("POST", opts["central_url"].rstrip("/") + "/v1/report", opts["site_key"], card)
+            log.info("report sent: %s", (reply or {}).get("score"))
+            return reply
+        except Exception as exc:  # noqa: BLE001
+            if gap is None or (isinstance(exc, urllib.error.HTTPError) and exc.code in SEND_REFUSED):
+                log.error("could not send the report to central: %s", exc)
+                return None
+            wait = gap * random.uniform(1, 1.25)   # noqa: S311 — spreading load, not a secret
+            log.warning("could not reach central: %s; trying again in %d s", exc, wait)
+            time.sleep(wait)
+
+
 def cycle(opts, token):
     now = datetime.now(UTC)
     data, ha_version = gather(token)
@@ -527,12 +552,7 @@ def cycle(opts, token):
     if data.get("states") is not None:  # don't overwrite memory with nothing when HA was unreadable
         save_memory(memory)
     card = build_card(opts, ha_version, results, data["errors"], now, memory.get(PUBLISHED_KEY))
-    reply = None
-    try:
-        reply = http("POST", opts["central_url"].rstrip("/") + "/v1/report", opts["site_key"], card)
-        log.info("report sent: %s", (reply or {}).get("score"))
-    except Exception as exc:  # noqa: BLE001
-        log.error("could not reach central: %s", exc)
+    reply = send_report(opts, card)
     status, published = None, []
     try:
         offers = fix_offers(reply, opts)
